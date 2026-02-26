@@ -27,11 +27,26 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import json
+from typing import Any, Dict, List
+
+from ouroboros.tools.registry import ToolContext, ToolEntry
 
 # Per Nominatim ToS, you must include a valid contact (e.g., email) in the User-Agent
 _USER_AGENT = "OuroborosAgent/1.0 (contact via Telegram bot)"
 
 _BASE_URL = "https://nominatim.openstreetmap.org/search"
+
+
+def _geo_lookup(ctx: ToolContext, address: str) -> str:
+    """Tool wrapper for geo_lookup that returns JSON string."""
+    try:
+        result = geo_lookup(address)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except LookupError as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"Unexpected error: {e!r}"}, ensure_ascii=False)
 
 
 def geo_lookup(address: str) -> dict:
@@ -52,7 +67,6 @@ def geo_lookup(address: str) -> dict:
     except urllib.error.URLError as e:
         raise LookupError(f"Network error: {e.reason}") from e
 
-    import json
     try:
         results = json.loads(data)
     except json.JSONDecodeError as e:
@@ -73,3 +87,23 @@ def geo_lookup(address: str) -> dict:
         "osm_type": r.get("osm_type", "unknown"),
         "osm_id": int(r.get("osm_id", 0)),
     }
+
+
+def get_tools() -> List[ToolEntry]:
+    """Export tool entry for LLM tool loop."""
+    return [
+        ToolEntry("geo_lookup", {
+            "name": "geo_lookup",
+            "description": "Geographical address lookup via OpenStreetMap Nominatim API. Returns latitude, longitude, and metadata for any address worldwide. No API key required.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "address": {
+                        "type": "string",
+                        "description": "Human-readable address (e.g., '1600 Amphitheatre Parkway, Mountain View, CA')"
+                    }
+                },
+                "required": ["address"]
+            },
+        }, _geo_lookup, timeout_sec=30),
+    ]

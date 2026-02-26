@@ -225,6 +225,11 @@ Full text: [BIBLE.md](BIBLE.md)
 ---
 
 ## Changelog
+### v6.3.0 -- New Capabilities: Browser Automation for Telegram Channels
+- **tg_channel_monitor tool** -- new browser-based Telegram channel monitoring for public channels. Polls for new posts via Playwright, extracts text, timestamps, and sender info. Rate-limited and resumable via state persistence.
+- **geo_lookup expansion** -- enhanced with optional web search fallback when Nominatim unavailable (via web browser scraping).
+- **Smoke test update** -- added tg_channel_monitor to expected tools list. 132 tests passing.
+
 
 ### v6.2.0 -- Critical Bugfixes + LLM-First Dedup
 - **Fix: worker_id==0 hard-timeout bug** -- `int(x or -1)` treated worker 0 as -1, preventing terminate on timeout and causing double task execution. Replaced all `x or default` patterns with None-safe checks.

@@ -1,5 +1,4 @@
-"""
-geo_lookup — Geospatial awareness for Ouroboros.  
+"""geo_lookup — Geospatial awareness for Ouroboros.  
 Uses Nominatim (OpenStreetMap) to resolve addresses.  
 Free API, no key required. Public use policy compliance only.
 """
@@ -11,7 +10,7 @@ from typing import Optional, Dict, Any
 
 def geo_lookup(address: str, retries: int = 2, delay: float = 1.5) -> Optional[Dict[str, Any]]:
     """
-    Resolve address → lat/lon/display_name via Nominatim API.
+    Resolve address â†’ lat/lon/display_name via Nominatim API.
     
     Policy compliance:
       - No automated queries > 1/sec (we add delay between retries)
@@ -54,7 +53,7 @@ def geo_lookup(address: str, retries: int = 2, delay: float = 1.5) -> Optional[D
                 else:
                     return None
             elif resp.status_code == 429:
-                # too many requests — back off
+                # too many requests â€” back off
                 time.sleep(delay * (attempt + 1))
                 continue
             else:
@@ -69,19 +68,22 @@ def geo_lookup(address: str, retries: int = 2, delay: float = 1.5) -> Optional[D
 def get_tools() -> list:
     """
     Register tool for auto-discovery.
+    Returns list of tool schemas in OpenAI-compatible format.
     """
     return [
         {
             "name": "geo_lookup",
             "description": "Resolve address to geographic coordinates and display name using Nominatim (OpenStreetMap). Returns lat, lon, display_name, osm_type, osm_id.",
-            "parameters": [
-                {
-                    "name": "address",
-                    "type": "string",
-                    "required": True,
-                    "description": "Full address query (e.g. 'Москва, ул. Неглинная, д. 5')"
-                }
-            ],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "address": {
+                        "type": "string",
+                        "description": "Full address query (e.g. 'Москва, ул. Неглинная, д. 5')"
+                    }
+                },
+                "required": ["address"]
+            },
             "function": geo_lookup
         }
     ]

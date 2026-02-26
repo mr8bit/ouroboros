@@ -1,5 +1,5 @@
 """
-Ouroboros — Tool registry (SSOT).
+Ouroboros â€” Tool registry (SSOT).
 
 Plugin architecture: each module in tools/ exports get_tools().
 ToolRegistry collects all tools, provides schemas() and execute().
@@ -27,7 +27,7 @@ class BrowserState:
 
 @dataclass
 class ToolContext:
-    """Tool execution context — passed from the agent before each task."""
+    """Tool execution context â€” passed from the agent before each task."""
 
     repo_dir: pathlib.Path
     drive_root: pathlib.Path
@@ -95,7 +95,7 @@ class ToolRegistry:
     """Ouroboros tool registry (SSOT).
 
     To add a tool: create a module in ouroboros/tools/,
-    export get_tools() -> List[ToolEntry].
+    export get_tools() -> List[ToolEntry] or List[dict].
     """
 
     def __init__(self, repo_dir: pathlib.Path, drive_root: pathlib.Path):
@@ -103,10 +103,35 @@ class ToolRegistry:
         self._ctx = ToolContext(repo_dir=repo_dir, drive_root=drive_root)
         self._load_modules()
 
+    def _normalize_tool(self, entry: Any) -> ToolEntry:
+        """Auto-convert legacy dict params to ToolEntry."""
+        if isinstance(entry, ToolEntry):
+            return entry
+        if isinstance(entry, dict):
+            name = entry.get("name")
+            if not name:
+                raise ValueError(f"Tool entry missing 'name': {entry}")
+            func = entry.get("function")
+            if not func:
+                raise ValueError(f"Tool '{name}' missing 'function'")
+            desc = entry.get("description", "")
+            params = entry.get("parameters", [])
+            # Build minimal schema expected by LLM
+            schema = {"description": desc, "parameters": params}
+            return ToolEntry(
+                name=name,
+                schema=schema,
+                handler=func,
+                is_code_tool=entry.get("is_code_tool", False),
+                timeout_sec=entry.get("timeout_sec", 120),
+            )
+        raise TypeError(f"Tool entry must be ToolEntry or dict, got {type(entry)}")
+
     def _load_modules(self) -> None:
         """Auto-discover tool modules in ouroboros/tools/ that export get_tools()."""
         import importlib
         import pkgutil
+        import logging
         import ouroboros.tools as tools_pkg
         for _importer, modname, _ispkg in pkgutil.iter_modules(tools_pkg.__path__):
             if modname.startswith("_") or modname == "registry":
@@ -114,12 +139,12 @@ class ToolRegistry:
             try:
                 mod = importlib.import_module(f"ouroboros.tools.{modname}")
                 if hasattr(mod, "get_tools"):
-                    for entry in mod.get_tools():
+                    for raw_entry in mod.get_tools():
+                        entry = self._normalize_tool(raw_entry)
                         self._entries[entry.name] = entry
-            except Exception:
-                import logging
+            except Exception as e:
                 logging.getLogger(__name__).warning(
-                    "Failed to load tool module %s", modname, exc_info=True)
+                    "Failed to load tool module (normalize): %s", str(e), exc_info=True)
 
     def set_context(self, ctx: ToolContext) -> None:
         self._ctx = ctx
@@ -167,13 +192,13 @@ class ToolRegistry:
     def execute(self, name: str, args: Dict[str, Any]) -> str:
         entry = self._entries.get(name)
         if entry is None:
-            return f"⚠️ Unknown tool: {name}. Available: {', '.join(sorted(self._entries.keys()))}"
+            return f"âš  Unknown tool: {name}. Available: {', '.join(sorted(self._entries.keys()))}"
         try:
             return entry.handler(self._ctx, **args)
         except TypeError as e:
-            return f"⚠️ TOOL_ARG_ERROR ({name}): {e}"
+            return f"âš  TOOL_ARG_ERROR ({name}): {e}"
         except Exception as e:
-            return f"⚠️ TOOL_ERROR ({name}): {e}"
+            return f"âš  TOOL_ERROR ({name}): {e}"
 
     def override_handler(self, name: str, handler) -> None:
         """Override the handler for a registered tool (used for closure injection)."""

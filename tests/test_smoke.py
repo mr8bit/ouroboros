@@ -109,7 +109,7 @@ EXPECTED_TOOLS = [
     # VLM / Vision
     "analyze_screenshot", "vlm_query",
     # Message routing
-    "forward_to_worker", "geo_lookup",
+    "forward_to_worker", "geo_lookup", "tg_channel_monitor",
     # Context management
     "compact_context",
     "list_available_tools",

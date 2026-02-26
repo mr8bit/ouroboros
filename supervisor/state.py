@@ -269,6 +269,10 @@ def check_openrouter_ground_truth() -> Optional[Dict[str, float]]:
     """
     try:
         import urllib.request
+        base_url = str(os.environ.get("OUROBOROS_LLM_BASE_URL", "") or "").lower()
+        # Ground-truth endpoint is OpenRouter-specific.
+        if "openrouter.ai" not in base_url:
+            return None
         api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         if not api_key:
             return None

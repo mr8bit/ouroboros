@@ -21,7 +21,24 @@ MAX_MODELS = 10
 # Concurrency limit for parallel requests
 CONCURRENCY_LIMIT = 5
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+def _llm_base_url() -> str:
+    return (
+        os.environ.get("OUROBOROS_LLM_BASE_URL")
+        or "https://foundation-models.api.cloud.ru/v1"
+    ).rstrip("/")
+
+
+def _llm_chat_url() -> str:
+    return f"{_llm_base_url()}/chat/completions"
+
+
+def _llm_api_key() -> str:
+    return (
+        os.environ.get("OUROBOROS_LLM_API_KEY", "")
+        or os.environ.get("FOUNDATION_MODELS_API_KEY", "")
+        or os.environ.get("API_KEY", "")
+        or os.environ.get("OPENROUTER_API_KEY", "")
+    )
 
 
 def get_tools():
@@ -54,7 +71,7 @@ def get_tools():
                             "type": "array",
                             "items": {"type": "string"},
                             "description": (
-                                "OpenRouter model identifiers to query "
+                                "Model identifiers to query "
                                 "(e.g. 3 diverse models for good coverage)"
                             ),
                         },
@@ -92,7 +109,7 @@ async def _query_model(client, model, messages, api_key, semaphore):
     async with semaphore:
         try:
             resp = await client.post(
-                OPENROUTER_URL,
+                _llm_chat_url(),
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -146,9 +163,9 @@ async def _multi_model_review_async(content: str, prompt: str, models: list, ctx
     if len(models) == 0:
         return {"error": "At least one model is required"}
 
-    api_key = os.environ.get("OPENROUTER_API_KEY", "")
+    api_key = _llm_api_key()
     if not api_key:
-        return {"error": "OPENROUTER_API_KEY not set"}
+        return {"error": "OUROBOROS_LLM_API_KEY (or FOUNDATION_MODELS_API_KEY/API_KEY) not set"}
 
     messages = [
         {"role": "system", "content": prompt},
@@ -229,9 +246,10 @@ def _parse_model_response(model: str, result, headers_dict) -> dict:
             cost = float(result["usage"]["total_cost"])
         # Finally check headers
         elif headers_dict:
-            # Case-insensitive search for cost header
+            # Provider-specific optional cost headers.
             for key, value in headers_dict.items():
-                if key.lower() == "x-openrouter-cost":
+                key_l = str(key).lower()
+                if key_l in ("x-openrouter-cost", "x-cost", "x-usage-cost"):
                     cost = float(value)
                     break
     except (ValueError, TypeError, KeyError):

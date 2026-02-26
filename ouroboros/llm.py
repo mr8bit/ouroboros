@@ -102,6 +102,15 @@ def fetch_openrouter_pricing() -> Dict[str, Tuple[float, float, float]]:
         return {}
 
 
+# Fallback chain: if primary models fail, try these in order
+GENERAL_FALLBACK_MODELS = [
+    "openai/gpt-4o-mini",
+    "anthropic/claude-3.5-sonnet",
+    "deepseek-chat",
+    "google/gemini-1.5-flash",
+]
+
+
 class LLMClient:
     """OpenAI-compatible API wrapper. All LLM calls go through this class."""
 
@@ -295,7 +304,7 @@ class LLMClient:
         return os.environ.get("OUROBOROS_MODEL", "ai-sage/GigaChat3-10B-A1.8B")
 
     def available_models(self) -> List[str]:
-        """Return list of available models from env (for switch_model tool schema)."""
+        """Return list of available models from env, merged with safe fallbacks."""
         main = os.environ.get("OUROBOROS_MODEL", "ai-sage/GigaChat3-10B-A1.8B")
         code = os.environ.get("OUROBOROS_MODEL_CODE", "")
         light = os.environ.get("OUROBOROS_MODEL_LIGHT", "")
@@ -304,4 +313,8 @@ class LLMClient:
             models.append(code)
         if light and light != main and light != code:
             models.append(light)
+        # Append general fallbacks to ensure at least 3 reliable options
+        for fb in GENERAL_FALLBACK_MODELS:
+            if fb not in models:
+                models.append(fb)
         return models

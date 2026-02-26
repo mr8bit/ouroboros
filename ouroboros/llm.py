@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -111,6 +112,117 @@ GENERAL_FALLBACK_MODELS = [
 ]
 
 
+# Global state for fallback rotation
+_fallback_state = {
+    "current_primary": None,
+    "fallback_index": 0,
+    "_lock": threading.Lock(),
+}
+
+
+def _init_fallback_state() -> None:
+    """Initialize fallback state from environment or defaults."""
+    global _fallback_state
+    default = os.environ.get("OUROBOROS_MODEL", "ai-sage/GigaChat3-10B-A1.8B")
+    _fallback_state["current_primary"] = default
+    _fallback_state["fallback_index"] = 0
+
+
+def _rotate_fallback_index() -> str:
+    """Rotate to next fallback model and return it."""
+    global _fallback_state
+    with _fallback_state["_lock"]:
+        idx = _fallback_state["fallback_index"]
+        model = GENERAL_FALLBACK_MODELS[idx % len(GENERAL_FALLBACK_MODELS)]
+        _fallback_state["fallback_index"] = (idx + 1) % len(GENERAL_FALLBACK_MODELS)
+        return model
+
+
+def _track_primary(model: str) -> None:
+    """Record primary model change (e.g., from switch_to_fallback)."""
+    global _fallback_state
+    with _fallback_state["_lock"]:
+        _fallback_state["current_primary"] = model
+        # Reset fallback_index when switching back to primary or to a new base
+        if model not in GENERAL_FALLBACK_MODELS:
+            _fallback_state["fallback_index"] = 0
+
+
+def switch_to_fallback(current_model: str) -> str:
+    """
+    Switch to next model in GENERAL_FALLBACK_MODELS.
+    Returns the new model name.
+    If current model is not in fallback chain, will start from index 0.
+    """
+    # If current model is already in fallback chain, start from the next index
+    if current_model in GENERAL_FALLBACK_MODELS:
+        idx = GENERAL_FALLBACK_MODELS.index(current_model)
+        next_idx = (idx + 1) % len(GENERAL_FALLBACK_MODELS)
+        new_model = GENERAL_FALLBACK_MODELS[next_idx]
+    else:
+        # Not in chain — start from first fallback
+        new_model = _rotate_fallback_index()
+
+    log.info(f"[LLM] Fallback switch: {current_model} → {new_model}")
+    # Record in knowledge base for continuity
+    knowledge_write(
+        topic="model_fallback_status",
+        mode="overwrite",
+        content=f"Current primary model: {new_model}\nLast fallback switch: {time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime())}\n",
+    )
+    # Update global state
+    _track_primary(new_model)
+    return new_model
+
+
+def health_check(model: str, timeout: int = 5) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Minimal ping to verify model responsiveness.
+    Returns (success, metrics).
+    """
+    default_msg = {"role": "user", "content": "ping"}
+    try:
+        client = LLMClient()
+        # short request
+        start = time.time()
+        # no tools, no reasoning overhead
+        msg, usage = client.chat(
+            messages=[default_msg],
+            model=model,
+            tools=None,
+            reasoning_effort="minimal",
+            max_tokens=5,
+        )
+        elapsed = time.time() - start
+        success = (msg.get("content") or "").strip().lower() in ("pong", "ok", "hi", "hello", "")
+        return success, {"elapsed_sec": elapsed, "tokens": usage.get("total_tokens", 0)}
+    except Exception as e:
+        return False, {"error": str(e)}
+
+
+def _log_event(event_type: str, model: str, payload: Dict[str, Any]) -> None:
+    """Log event to events.jsonl via supervisor."""
+    import json
+    import os
+    from datetime import datetime, timezone
+
+    event = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": event_type,
+        "model": model,
+        "payload": payload,
+    }
+    # Attempt to append to Drive log; if unavailable, silent drop
+    try:
+        drive_write(
+            path="logs/events.jsonl",
+            mode="append",
+            content=json.dumps(event, ensure_ascii=False) + "\n",
+        )
+    except Exception:
+        pass  # Crawling up — don’t crash on logging failure
+
+
 class LLMClient:
     """OpenAI-compatible API wrapper. All LLM calls go through this class."""
 
@@ -182,71 +294,99 @@ class LLMClient:
         tool_choice: str = "auto",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call. Returns: (response_message_dict, usage_dict with cost)."""
-        client = self._get_client()
-        effort = normalize_reasoning_effort(reasoning_effort)
 
-        kwargs: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-        }
-        is_openrouter = "openrouter.ai" in str(self._base_url).lower()
-        if is_openrouter:
-            extra_body: Dict[str, Any] = {
-                "reasoning": {"effort": effort, "exclude": True},
-            }
-            # Pin Anthropic models to Anthropic provider for prompt caching
-            if model.startswith("anthropic/"):
-                extra_body["provider"] = {
-                    "order": ["Anthropic"],
-                    "allow_fallbacks": False,
-                    "require_parameters": True,
+        max_attempts = 3
+        last_exception: Optional[Exception] = None
+
+        for attempt in range(max_attempts):
+            current_model = model if attempt == 0 else switch_to_fallback(model)
+            try:
+                client = self._get_client()
+                effort = normalize_reasoning_effort(reasoning_effort)
+
+                kwargs: Dict[str, Any] = {
+                    "model": current_model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
                 }
-            kwargs["extra_body"] = extra_body
-        if tools:
-            # Add cache_control to last tool for Anthropic prompt caching
-            # This caches all tool schemas (they never change between calls)
-            tools_with_cache = [t for t in tools]  # shallow copy
-            if tools_with_cache:
-                last_tool = {**tools_with_cache[-1]}  # copy last tool
-                last_tool["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
-                tools_with_cache[-1] = last_tool
-            kwargs["tools"] = tools_with_cache
-            kwargs["tool_choice"] = tool_choice
+                is_openrouter = "openrouter.ai" in str(self._base_url).lower()
+                if is_openrouter:
+                    extra_body: Dict[str, Any] = {
+                        "reasoning": {"effort": effort, "exclude": True},
+                    }
+                    # Pin Anthropic models to Anthropic provider for prompt caching
+                    if current_model.startswith("anthropic/"):
+                        extra_body["provider"] = {
+                            "order": ["Anthropic"],
+                            "allow_fallbacks": False,
+                            "require_parameters": True,
+                        }
+                    kwargs["extra_body"] = extra_body
+                if tools:
+                    # Add cache_control to last tool for Anthropic prompt caching
+                    # This caches all tool schemas (they never change between calls)
+                    tools_with_cache = [t for t in tools]  # shallow copy
+                    if tools_with_cache:
+                        last_tool = {**tools_with_cache[-1]}  # copy last tool
+                        last_tool["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+                        tools_with_cache[-1] = last_tool
+                    kwargs["tools"] = tools_with_cache
+                    kwargs["tool_choice"] = tool_choice
 
-        resp = client.chat.completions.create(**kwargs)
-        resp_dict = resp.model_dump()
-        usage = resp_dict.get("usage") or {}
-        choices = resp_dict.get("choices") or [{}]
-        msg = (choices[0] if choices else {}).get("message") or {}
+                resp = client.chat.completions.create(**kwargs)
+                resp_dict = resp.model_dump()
+                usage = resp_dict.get("usage") or {}
+                choices = resp_dict.get("choices") or [{}]
+                msg = (choices[0] if choices else {}).get("message") or {}
 
-        # Extract cached_tokens from prompt_tokens_details if available
-        if not usage.get("cached_tokens"):
-            prompt_details = usage.get("prompt_tokens_details") or {}
-            if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens"):
-                usage["cached_tokens"] = int(prompt_details["cached_tokens"])
+                # Extract cached_tokens from prompt_tokens_details if available
+                if not usage.get("cached_tokens"):
+                    prompt_details = usage.get("prompt_tokens_details") or {}
+                    if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens"):
+                        usage["cached_tokens"] = int(prompt_details["cached_tokens"])
 
-        # Extract cache_write_tokens from prompt_tokens_details if available
-        # OpenRouter: "cache_write_tokens"
-        # Native Anthropic: "cache_creation_tokens" or "cache_creation_input_tokens"
-        if not usage.get("cache_write_tokens"):
-            prompt_details_for_write = usage.get("prompt_tokens_details") or {}
-            if isinstance(prompt_details_for_write, dict):
-                cache_write = (prompt_details_for_write.get("cache_write_tokens")
-                              or prompt_details_for_write.get("cache_creation_tokens")
-                              or prompt_details_for_write.get("cache_creation_input_tokens"))
-                if cache_write:
-                    usage["cache_write_tokens"] = int(cache_write)
+                # Extract cache_write_tokens from prompt_tokens_details if available
+                # OpenRouter: "cache_write_tokens"
+                # Native Anthropic: "cache_creation_tokens" or "cache_creation_input_tokens"
+                if not usage.get("cache_write_tokens"):
+                    prompt_details_for_write = usage.get("prompt_tokens_details") or {}
+                    if isinstance(prompt_details_for_write, dict):
+                        cache_write = (prompt_details_for_write.get("cache_write_tokens")
+                                      or prompt_details_for_write.get("cache_creation_tokens")
+                                      or prompt_details_for_write.get("cache_creation_input_tokens"))
+                        if cache_write:
+                            usage["cache_write_tokens"] = int(cache_write)
 
-        # Ensure cost is present in usage (OpenRouter includes it, but fallback if missing)
-        if not usage.get("cost"):
-            gen_id = resp_dict.get("id") or ""
-            if gen_id:
-                cost = self._fetch_generation_cost(gen_id)
-                if cost is not None:
-                    usage["cost"] = cost
+                # Ensure cost is present in usage (OpenRouter includes it, but fallback if missing)
+                if not usage.get("cost"):
+                    gen_id = resp_dict.get("id") or ""
+                    if gen_id:
+                        cost = self._fetch_generation_cost(gen_id)
+                        if cost is not None:
+                            usage["cost"] = cost
 
-        return msg, usage
+                return msg, usage
+
+            except Exception as e:
+                last_exception = e
+                log.warning(
+                    f"[LLM] Attempt {attempt + 1}/{max_attempts} failed on {current_model}: {e}"
+                )
+                _log_event(
+                    "llm_call_failed",
+                    current_model,
+                    {"exception": str(e), "attempt": attempt + 1},
+                )
+                if attempt < max_attempts - 1:
+                    # Wait briefly before retry (not to hammer the same failing endpoint)
+                    time.sleep(1)
+                    continue
+                # Last attempt — propogate error
+                log.error(f"[LLM] All {max_attempts} attempts failed.")
+                raise last_exception
+
+        # Unreachable
+        raise last_exception
 
     def vision_query(
         self,
@@ -257,7 +397,7 @@ class LLMClient:
         reasoning_effort: str = "low",
     ) -> Tuple[str, Dict[str, Any]]:
         """
-        Send a vision query to an LLM. Lightweight — no tools, no loop.
+        Send a vision query to an VLM. Lightweight — no tools, no loop.
 
         Args:
             prompt: Text instruction for the model
@@ -318,3 +458,73 @@ class LLMClient:
             if fb not in models:
                 models.append(fb)
         return models
+
+
+# Background health check loop (only runs when scheduled)
+_health_check_running = False
+_health_check_thread: Optional[threading.Thread] = None
+
+
+def _health_check_loop(interval_minutes: int = 5, model: Optional[str] = None) -> None:
+    """Run periodic health check on primary model."""
+    global _health_check_running, _health_check_thread
+    # Use configured model or default
+    target_model = model or os.environ.get("OUROBOROS_MODEL", "ai-sage/GigaChat3-10B-A1.8B")
+
+    while _health_check_running:
+        success, metrics = health_check(target_model)
+        if success:
+            log.info(f"[LLM] Health check passed: {target_model} (resp in {metrics.get('elapsed_sec', '?')}s)")
+        else:
+            log.warning(f"[LLM] Health check FAILED for {target_model}: {metrics.get('error', 'unk')}")
+            # Auto-switch to fallback only if health fails twice in a row
+            # (stored in knowledge base as debounce)
+            try:
+                from Drive import knowledge_read
+                prev_fail = knowledge_read(topic="model_fallback_status")
+                if "last_fail_at" in prev_fail:
+                    # Already failed once — switch now
+                    switch_to_fallback(target_model)
+                    # Record success event to events
+                    _log_event("llm_auto_fallback", target_model, {})
+                    # Reset failure marker
+                    knowledge_write(
+                        topic="model_fallback_status",
+                        mode="overwrite",
+                        content=f"Current primary model: {target_model}\nAuto-fallback triggered due to consecutive failures.\n",
+                    )
+            except Exception:
+                pass
+
+        # Wait before next check
+        time.sleep(interval_minutes * 60)
+
+
+def schedule_health_check_loop(interval_minutes: int = 5, model: Optional[str] = None) -> None:
+    """Start background health check loop (if not already running)."""
+    global _health_check_running, _health_check_thread
+    if _health_check_running:
+        log.info("[LLM] Health check loop already running.")
+        return
+
+    _health_check_running = True
+    _health_check_thread = threading.Thread(
+        target=_health_check_loop,
+        args=(interval_minutes, model),
+        daemon=True,
+        name="llm_health_monitor",
+    )
+    _health_check_thread.start()
+    log.info(f"[LLM] Health check loop started: interval={interval_minutes}min, model={model or 'default'}")
+
+
+def stop_health_check_loop() -> None:
+    """Stop background health check loop."""
+    global _health_check_running, _health_check_thread
+    if not _health_check_running:
+        return
+    _health_check_running = False
+    if _health_check_thread and _health_check_thread.is_alive():
+        _health_check_thread.join(timeout=5)
+    _health_check_thread = None
+    log.info("[LLM] Health check loop stopped.")
